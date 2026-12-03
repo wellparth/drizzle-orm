@@ -1,5 +1,9 @@
 import { test as brotest } from '@drizzle-team/brocli';
-import { assert, expect, test } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, assert, expect, test } from 'vitest';
 import { exportRaw } from '../src/cli/schema';
 
 // good:
@@ -77,3 +81,33 @@ test('err #5', async (t) => {
 	const res = await brotest(exportRaw, '--config=drizzle.config.ts --dialect=postgresql');
 	assert.equal(res.type, 'error');
 });
+
+const tempDirs: string[] = [];
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const runExport = (args: string[]) => {
+	const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/cli/index.ts', 'export', ...args], {
+		cwd: resolve(__dirname, '..'),
+		env: { ...process.env, TEST_CONFIG_PATH_PREFIX: '' },
+		encoding: 'utf8',
+		timeout: 15000,
+	});
+	expect(result.error).toBeUndefined();
+	return result;
+};
+
+test.each(['postgresql', 'mysql', 'singlestore', 'sqlite', 'turso'] as const)(
+	'exits non-zero when %s export fails',
+	(dialect) => {
+		const dir = mkdtempSync(join(tmpdir(), `drizzle-export-${dialect}-`));
+		tempDirs.push(dir);
+		const schemaPath = join(dir, 'schema.ts');
+		writeFileSync(schemaPath, `throw new Error('broken schema');\n`);
+
+		const result = runExport([`--dialect=${dialect}`, `--schema=${schemaPath}`]);
+		expect(result.status, result.stdout + result.stderr).toBe(1);
+		expect(result.stderr).toContain('broken schema');
+	},
+);

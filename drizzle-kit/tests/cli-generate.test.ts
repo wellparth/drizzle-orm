@@ -1,5 +1,9 @@
 import { test as brotest } from '@drizzle-team/brocli';
-import { assert, expect, test } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
+import { afterEach, assert, expect, test } from 'vitest';
 import { generate } from '../src/cli/schema';
 
 // good:
@@ -257,3 +261,83 @@ test('err #8', async (t) => {
 	const res = await brotest(generate, '--config=drizzle.config.ts --dialect=postgresql');
 	assert.equal(res.type, 'error');
 });
+
+const tempDirs: string[] = [];
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const runGenerate = (args: string[]) => {
+	const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/cli/index.ts', 'generate', ...args], {
+		cwd: resolve(__dirname, '..'),
+		env: { ...process.env, TEST_CONFIG_PATH_PREFIX: '' },
+		encoding: 'utf8',
+		timeout: 15000,
+	});
+	expect(result.error).toBeUndefined();
+	return result;
+};
+
+const dialectSchemas = [
+	{
+		dialect: 'postgresql',
+		schema: (col: string) =>
+			`import { integer, pgTable, text } from ${JSON.stringify(require.resolve('drizzle-orm/pg-core'))};
+export const users = pgTable('users', { id: integer('id').primaryKey(), ${col}: text('${col}') });
+`,
+	},
+	{
+		dialect: 'mysql',
+		schema: (col: string) =>
+			`import { int, mysqlTable, text } from ${JSON.stringify(require.resolve('drizzle-orm/mysql-core'))};
+export const users = mysqlTable('users', { id: int('id').primaryKey(), ${col}: text('${col}') });
+`,
+	},
+	{
+		dialect: 'singlestore',
+		schema: (col: string) =>
+			`import { int, singlestoreTable, text } from ${JSON.stringify(require.resolve('drizzle-orm/singlestore-core'))};
+export const users = singlestoreTable('users', { id: int('id').primaryKey(), ${col}: text('${col}') });
+`,
+	},
+	{
+		dialect: 'sqlite',
+		schema: (col: string) =>
+			`import { integer, sqliteTable, text } from ${JSON.stringify(require.resolve('drizzle-orm/sqlite-core'))};
+export const users = sqliteTable('users', { id: integer('id').primaryKey(), ${col}: text('${col}') });
+`,
+	},
+	{
+		dialect: 'turso',
+		schema: (col: string) =>
+			`import { integer, sqliteTable, text } from ${JSON.stringify(require.resolve('drizzle-orm/sqlite-core'))};
+export const users = sqliteTable('users', { id: integer('id').primaryKey(), ${col}: text('${col}') });
+`,
+	},
+] as const;
+
+test.each(dialectSchemas)(
+	'exits non-zero when $dialect generate fails on non-TTY rename prompt',
+	({ dialect, schema }) => {
+		const dir = mkdtempSync(join(tmpdir(), `drizzle-generate-${dialect}-`));
+		tempDirs.push(dir);
+		const schemaPath = join(dir, 'schema.ts');
+		const outDir = join(dir, 'drizzle');
+		const relativeOut = relative(resolve(__dirname, '..'), outDir);
+
+		writeFileSync(schemaPath, schema('name'));
+		const init = runGenerate([`--dialect=${dialect}`, `--schema=${schemaPath}`, `--out=${relativeOut}`, '--name=init']);
+		expect(init.status, init.stdout + init.stderr).toBe(0);
+
+		const beforeSql = readdirSync(outDir).filter((file) => file.endsWith('.sql'));
+		expect(beforeSql).toHaveLength(1);
+
+		writeFileSync(schemaPath, schema('title'));
+		const swap = runGenerate([`--dialect=${dialect}`, `--schema=${schemaPath}`, `--out=${relativeOut}`, '--name=swap']);
+		expect(swap.status, swap.stdout + swap.stderr).toBe(1);
+		expect(swap.stderr).toContain('Interactive prompts require a TTY terminal');
+
+		const afterSql = readdirSync(outDir).filter((file) => file.endsWith('.sql'));
+		expect(afterSql).toStrictEqual(beforeSql);
+	},
+);
